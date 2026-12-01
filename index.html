@@ -40,6 +40,16 @@
   .ex h3 { margin:0 0 2px; font-size:16px; }
   .ex .inputs { display:flex; gap:8px; margin-top:8px; }
   .ex .last { font-size:14px; color:var(--accent); margin-top:4px; }
+  .exhead { display:flex; justify-content:space-between; gap:8px; cursor:pointer; }
+  .exhead > div { flex:1; min-width:0; }
+  .chev { flex:none; color:var(--muted); font-size:18px; }
+  .sum { font-size:14px; margin-top:6px; } .sum.pre { color:var(--muted); font-style:italic; }
+  .sets { margin-top:10px; border-top:1px solid var(--line); padding-top:8px; }
+  .setrow { display:flex; gap:8px; align-items:center; margin:6px 0; }
+  .setrow .setno { width:46px; flex:none; font-size:14px; color:var(--muted); }
+  .setrow input { flex:1; min-width:0; }
+  input.pre { color:var(--muted); font-style:italic; }
+  .addset { font-size:14px; }
   .info { background:#eef3f1; } .info h3 { margin:2px 0; font-size:16px; }
   .stats { display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .stats strong { font-size:17px; }
@@ -48,6 +58,7 @@
   .right { display:flex; align-items:center; gap:8px; }
   .tick { width:40px; height:40px; padding:0; border-radius:50%; background:#fff; color:var(--ok);
           border:2px solid var(--ok); font-size:20px; line-height:1; }
+  .tick.cross { color:var(--bad); border-color:var(--bad); }
   .sync { font-size:12px; color:var(--muted); text-align:center; min-height:16px; }
   .actions { display:flex; gap:8px; margin:16px 0 32px; }
   .actions button { flex:1; padding:14px; }
@@ -192,10 +203,7 @@ function lastFor(session, exercise, beforeDate) {
   return (lastIndex[session + '|' + exercise] || []).find(e => e.date < beforeDate) || null;
 }
 function lastText(e) {
-  const parts = [];
-  if (filled(e.weight)) parts.push(esc(e.weight) + ' kg');
-  if (filled(e.reps)) parts.push((parts.length ? '× ' : '') + esc(e.reps));
-  return 'Last: ' + parts.join(' ') + ' · ' + esc(short(e.date));
+  return 'Last: ' + esc(setsSummary(setsFrom(e, 1))) + ' · ' + esc(short(e.date));
 }
 
 /* ---------- Week progress: sessions done this week ---------- */
@@ -325,19 +333,22 @@ function renderDayBody() {
       <div><div class="muted">${esc(s.slot === 'Main' ? 'Session' : s.slot)}</div><h2>${esc(s.session)}</h2></div>
       <div class="right">
         <span class="badge ${esc(s.status)}">${esc(s.status)}</span>
-        ${isSimple(s) && s.status !== 'Attended' ? `<button class="tick" data-tick="${i}" aria-label="Mark attended">✓</button>` : ''}
+        ${s.status !== 'Missed' && s.status !== 'Attended' ? `<button class="tick cross" data-i="${i}" data-status="Missed" aria-label="Mark missed">✗</button>` : ''}
+        ${isSimple(s) && s.status !== 'Attended' ? `<button class="tick" data-i="${i}" data-status="Attended" aria-label="Mark attended">✓</button>` : ''}
       </div>
     </div>`).join('');
   body.querySelectorAll('.session').forEach(el => el.onclick = () => showSession(Number(el.dataset.i)));
+  // ✓ (run / Muay Thai) and ✗ (any session not logged yet): one tap, notes and weights left as they are
   body.querySelectorAll('.tick').forEach(btn => btn.onclick = async (ev) => {
     ev.stopPropagation();
-    const s = d.sessions[Number(btn.dataset.tick)];
+    const s = d.sessions[Number(btn.dataset.i)];
+    const label = btn.textContent;
     btn.disabled = true; btn.textContent = '…';
     try {
-      await saveStatus(dateStr, s.slot, 'Attended'); // notes and weights left as they are
+      await saveStatus(dateStr, s.slot, btn.dataset.status);
       if (current.screen === 'day' && current.date === dateStr) renderDayBody();
     } catch (e) {
-      btn.disabled = false; btn.textContent = '✓';
+      btn.disabled = false; btn.textContent = label;
       const m = document.getElementById('daymsg');
       if (m) m.innerHTML = `<div class="msg err">Not saved: ${esc(friendly(e.message))} Try again.</div>`;
     }
@@ -345,6 +356,44 @@ function renderDayBody() {
 }
 
 /* ---------- Session ---------- */
+/* ---------- Per-set logging ----------
+   Stored in the same WeightLog columns as before (no script change):
+   one weight for all sets  -> Weight = 30            Reps = 8 | 8 | 7
+   different weights        -> Weight = 30 | 30 | 32.5 */
+const SEP = ' | ';
+function plannedSets(setsReps) {
+  const m = /^\s*(\d+)\s*x/i.exec(String(setsReps || ''));
+  return m ? Math.min(Math.max(Number(m[1]), 1), 10) : 1;
+}
+function splitVals(v, n) {
+  const s = filled(v) ? String(v).trim() : '';
+  if (!s) return [];
+  if (s.includes('|')) return s.split('|').map(t => t.trim());
+  // Older free-text entries such as "3x8-8-8" or "8,8,7"
+  const parts = s.replace(/^\d+\s*x\s*/i, '').split(/[-,\/\s]+/).filter(Boolean);
+  return parts.length === n && n > 1 ? parts : [s];
+}
+function setsFrom(logged, n) {
+  const w = splitVals(logged && logged.weight, n), r = splitVals(logged && logged.reps, n);
+  const rows = Math.max(n, w.length, r.length);
+  if (w.length === 1 && rows > 1) while (w.length < rows) w.push(w[0]); // same weight every set
+  return Array.from({ length: rows }, (_, k) => ({ w: w[k] || '', r: r[k] || '' }));
+}
+function packSets(sets) {
+  const trimEnd = a => { while (a.length && a[a.length - 1] === '') a.pop(); return a; };
+  const ws = sets.map(x => x.w.trim().replace(',', '.')), rs = sets.map(x => x.r.trim());
+  const used = ws.filter(Boolean);
+  const weight = !used.length ? '' : used.every(v => v === used[0]) ? used[0] : trimEnd(ws).join(SEP);
+  return { weight, reps: trimEnd(rs).join(SEP) };
+}
+function setsSummary(sets) {
+  const done = sets.filter(x => x.w || x.r);
+  if (!done.length) return 'Tap to log sets';
+  const ws = done.map(x => x.w);
+  if (ws[0] && ws.every(w => w === ws[0]) && done.every(x => x.r)) return ws[0] + ' kg × ' + done.map(x => x.r).join(', ');
+  return done.map(x => (x.w ? x.w + ' kg' : '') + (x.w && x.r ? ' × ' : '') + (x.r || '')).join(', ');
+}
+
 function showSession(i) {
   current.screen = 'session';
   const date = current.date;
@@ -361,17 +410,30 @@ function showSession(i) {
         ${x.notes ? `<div class="muted">${esc(x.notes)}</div>` : ''}
       </div>`;
     const last = lastFor(s.session, x.exercise, date);
+    const n = plannedSets(x.setsReps);
+    // Already logged for this day -> show that. Otherwise pre-fill from last time (same session + exercise).
+    const pre = !x.logged && last;
+    const sets = setsFrom(x.logged || (last ? { weight: last.weight, reps: last.reps } : null), n);
     return `
-      <div class="card ex">
-        <h3>${esc(x.exercise)}</h3>
-        <div class="muted">${esc(x.setsReps)}${x.rest ? ' · rest ' + esc(x.rest) : ''}</div>
-        ${x.notes ? `<div class="muted">${esc(x.notes)}</div>` : ''}
-        ${last ? `<div class="last">${lastText(last)}</div>` : ''}
-        <div class="inputs">
-          <div><label for="w${j}">Weight (kg)</label>
-            <input id="w${j}" inputmode="decimal" value="${esc(x.logged ? x.logged.weight : '')}"></div>
-          <div><label for="r${j}">Reps done</label>
-            <input id="r${j}" inputmode="text" placeholder="e.g. 8,8,7" value="${esc(x.logged ? x.logged.reps : '')}"></div>
+      <div class="card ex" data-j="${j}">
+        <div class="exhead">
+          <div><h3>${esc(x.exercise)}</h3>
+            <div class="muted">${esc(x.setsReps)}${x.rest ? ' · rest ' + esc(x.rest) : ''}</div>
+            ${x.notes ? `<div class="muted">${esc(x.notes)}</div>` : ''}
+            ${last ? `<div class="last">${lastText(last)}</div>` : ''}
+            <div class="sum${pre ? ' pre' : ''}" id="sum${j}">${esc(setsSummary(sets))}${pre ? ' (pre-filled)' : ''}</div>
+          </div>
+          <span class="chev">▾</span>
+        </div>
+        <div class="sets hidden" id="sets${j}">
+          ${pre ? `<div class="muted">Pre-filled from ${esc(short(last.date))}. Change what's different; clear anything you didn't do.</div>` : ''}
+          ${sets.map((st, k) => `
+            <div class="setrow">
+              <span class="setno">Set ${k + 1}</span>
+              <input class="w${pre ? ' pre' : ''}" inputmode="decimal" placeholder="kg" aria-label="Set ${k + 1} weight" value="${esc(st.w)}">
+              <input class="r${pre ? ' pre' : ''}" inputmode="numeric" placeholder="reps" aria-label="Set ${k + 1} reps" value="${esc(st.r)}">
+            </div>`).join('')}
+          <button class="ghost addset" type="button">+ Add set</button>
         </div>
       </div>`;
   }).join('');
@@ -389,11 +451,45 @@ function showSession(i) {
     </div>`;
   document.getElementById('back').onclick = () => showDay(date);
 
+  // Drop-down per exercise: tap the header to open/close its sets
+  const readSets = (card) => [...card.querySelectorAll('.setrow')].map(r => ({ w: r.querySelector('.w').value, r: r.querySelector('.r').value }));
+  app.querySelectorAll('.card.ex').forEach(card => {
+    const j = card.dataset.j, box = document.getElementById('sets' + j), sum = document.getElementById('sum' + j);
+    const refreshSum = () => { sum.textContent = setsSummary(readSets(card)); sum.classList.remove('pre'); };
+    card.querySelector('.exhead').onclick = () => { const open = box.classList.toggle('hidden') === false; card.querySelector('.chev').textContent = open ? '▴' : '▾'; };
+    const wire = (row) => {
+      row.querySelectorAll('input').forEach(inp => inp.addEventListener('input', () => {
+        card.querySelectorAll('input.pre').forEach(x => x.classList.remove('pre')); // edited: no longer just last week's
+        refreshSum();
+      }));
+      // Typing set 1's weight fills the empty weight boxes below it
+      row.querySelector('.w').addEventListener('change', (ev) => {
+        const rows = [...card.querySelectorAll('.setrow')];
+        if (rows[0] !== row) return;
+        rows.slice(1).forEach(r => { const w = r.querySelector('.w'); if (!w.value) w.value = ev.target.value; });
+        refreshSum();
+      });
+    };
+    card.querySelectorAll('.setrow').forEach(wire);
+    card.querySelector('.addset').onclick = () => {
+      const rows = card.querySelectorAll('.setrow'), k = rows.length + 1;
+      if (k > 10) return;
+      const prevW = rows.length ? rows[rows.length - 1].querySelector('.w').value : '';
+      const div = document.createElement('div');
+      div.className = 'setrow';
+      div.innerHTML = `<span class="setno">Set ${k}</span>
+        <input class="w" inputmode="decimal" placeholder="kg" aria-label="Set ${k} weight" value="${esc(prevW)}">
+        <input class="r" inputmode="numeric" placeholder="reps" aria-label="Set ${k} reps">`;
+      card.querySelector('.addset').before(div);
+      wire(div);
+    };
+  });
+
   const save = async (status, btn) => {
-    const weights = simple ? [] : s.exercises.map((x, j) => x.info ? null : {
-      exercise: x.exercise,
-      weight: document.getElementById('w' + j).value.trim(),
-      reps: document.getElementById('r' + j).value.trim()
+    const weights = simple ? [] : s.exercises.map((x, j) => {
+      if (x.info) return null;
+      const packed = packSets(readSets(app.querySelector(`.card.ex[data-j="${j}"]`)));
+      return { exercise: x.exercise, weight: packed.weight, reps: packed.reps };
     }).filter(Boolean);
     const notes = document.getElementById('notes').value;
     const buttons = app.querySelectorAll('.actions button');
