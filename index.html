@@ -65,6 +65,7 @@
   .msg { padding:10px 12px; border-radius:10px; margin:12px 0; }
   .msg.err { background:#fbe4e4; color:var(--bad); } .msg.good { background:#e3f1e4; color:var(--ok); }
   .hidden { display:none; }
+  .ver { font-size:12px; color:var(--muted); text-align:center; margin:4px 0 24px; }
   /* Progress page */
   h3.sec { font-size:15px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:22px 0 4px; }
   .wk { padding:10px 0; border-top:1px solid var(--line); }
@@ -78,13 +79,16 @@
 </head>
 <body>
 <main id="app"><p class="muted">Loading…</p></main>
+<div class="ver" id="ver"></div>
 
 <script>
-/* Training app v2.3 (1 Dec 2026) – reads/writes your sheet through its Apps Script link.
+/* Training app v2.4 (1 Dec 2026) – reads/writes your sheet through its Apps Script link.
    The link and PIN are stored only on this phone (never in this code).
    Speed: the whole 8 weeks are loaded in one call and kept on the phone,
    so screens open instantly and refresh quietly in the background.
-   v2.3: Progress page (attendance per week + latest/best per exercise). */
+   v2.3: Progress page (attendance per week + latest/best per exercise).
+   v2.4: version label at the bottom of each screen. Change APP_VERSION every time index.html is updated. */
+const APP_VERSION = '2.4';
 const store = {
   get url() { try { return localStorage.getItem('scriptUrl') || ''; } catch (e) { return ''; } },
   get pin() { try { return localStorage.getItem('pin') || ''; } catch (e) { return ''; } },
@@ -660,6 +664,7 @@ document.addEventListener('visibilitychange', () => {
   if (current.screen === 'day' && needsRefresh(current.date)) refresh().catch(() => {});
   else if (current.screen === 'progress' && needsRefresh()) refresh().catch(() => {});
 });
+document.getElementById('ver').textContent = 'App v' + APP_VERSION;
 if (store.url && store.pin) { data = cache.get(); buildLastIndex(); showDay(startDate()); } else showSetup();
 </script>
 </body>
