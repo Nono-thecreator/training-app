@@ -39,7 +39,11 @@
   .Pending, .Optional { background:#f6efd9; color:var(--pend); }
   .ex h3 { margin:0 0 2px; font-size:16px; }
   .ex .inputs { display:flex; gap:8px; margin-top:8px; }
+  .ex .last { font-size:14px; color:var(--accent); margin-top:4px; }
   .info { background:#eef3f1; } .info h3 { margin:2px 0; font-size:16px; }
+  .stats { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .stats strong { font-size:17px; }
+  .sync { font-size:12px; color:var(--muted); text-align:center; min-height:16px; }
   .actions { display:flex; gap:8px; margin:16px 0 32px; }
   .actions button { flex:1; padding:14px; }
   .msg { padding:10px 12px; border-radius:10px; margin:12px 0; }
@@ -51,31 +55,45 @@
 <main id="app"><p class="muted">Loading…</p></main>
 
 <script>
-/* Training app – reads/writes your sheet through its Apps Script link.
-   The link and PIN are stored only on this phone (never in this code). */
+/* Training app v2 (1 Dec 2026) – reads/writes your sheet through its Apps Script link.
+   The link and PIN are stored only on this phone (never in this code).
+   Speed: the whole 8 weeks are loaded in one call and kept on the phone,
+   so screens open instantly and refresh quietly in the background. */
 const store = {
   get url() { try { return localStorage.getItem('scriptUrl') || ''; } catch (e) { return ''; } },
   get pin() { try { return localStorage.getItem('pin') || ''; } catch (e) { return ''; } },
   save(url, pin) { try { localStorage.setItem('scriptUrl', url); localStorage.setItem('pin', pin); } catch (e) {} },
   clear() { try { localStorage.removeItem('scriptUrl'); localStorage.removeItem('pin'); } catch (e) {} }
 };
+// Saved copy of the plan + logs, one per sheet link
+const cache = {
+  key() { return 'cache:' + store.url; },
+  get() { try { return JSON.parse(localStorage.getItem(this.key()) || 'null'); } catch (e) { return null; } },
+  set(v) { try { localStorage.setItem(this.key(), JSON.stringify(v)); } catch (e) {} }
+};
 const FIRST_DAY = '2026-11-23', LAST_DAY = '2027-01-17';
+const STALE_MS = 60 * 1000; // refresh in background if the saved copy is older than this
 const app = document.getElementById('app');
-let current = { date: null, data: null, person: '' };
+let current = { date: null, screen: 'setup' };
+let data = null;          // { fetchedAt, person, days: { 'YYYY-MM-DD': day } }
+let lastIndex = {};       // exercise name -> [{date, weight, reps}] newest first
+let refreshing = null;    // the background refresh in progress, if any
+let refreshError = '';
+let supportsAll = true;   // false if the sheet still runs the old script
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
 }
 function iso(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
 function addDays(dateStr, n) { const [y, m, d] = dateStr.split('-').map(Number); return iso(new Date(y, m - 1, d + n)); }
-function pretty(dateStr) {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
-}
-function startDate() {
-  const t = iso(new Date());
-  return t < FIRST_DAY ? FIRST_DAY : t > LAST_DAY ? LAST_DAY : t;
-}
+function toDate(dateStr) { const [y, m, d] = dateStr.split('-').map(Number); return new Date(y, m - 1, d); }
+function pretty(dateStr) { return toDate(dateStr).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }); }
+function short(dateStr) { return toDate(dateStr).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }); }
+function clock(ms) { return new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); }
+function today() { return iso(new Date()); }
+function startDate() { const t = today(); return t < FIRST_DAY ? FIRST_DAY : t > LAST_DAY ? LAST_DAY : t; }
+function friendly(msg) { return msg === 'Failed to fetch' || /NetworkError|Load failed/.test(msg) ? 'No connection to the sheet.' : msg; }
+function filled(v) { return v !== null && v !== undefined && String(v).trim() !== ''; }
 
 async function call(body, url, pin) {
   const res = await fetch(url || store.url, {
@@ -83,13 +101,125 @@ async function call(body, url, pin) {
     headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // avoids CORS preflight
     body: JSON.stringify(Object.assign({ pin: pin || store.pin }, body))
   });
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.error || 'Something went wrong');
-  return data;
+  const out = await res.json();
+  if (!out.ok) throw new Error(out.error || 'Something went wrong');
+  return out;
+}
+
+/* ---------- Data: load, keep, refresh ---------- */
+function setData(d) {
+  data = d;
+  cache.set(d);
+  buildLastIndex();
+}
+
+function refresh() {
+  if (refreshing) return refreshing;
+  refreshError = '';
+  updateSync();
+  refreshing = (async () => {
+    try {
+      if (supportsAll) {
+        try {
+          const r = await call({ action: 'all' });
+          const days = {};
+          r.days.forEach(d => { days[d.date] = d; });
+          setData({ fetchedAt: Date.now(), person: r.person, days });
+          return;
+        } catch (e) {
+          if (!/Unknown action/.test(e.message)) throw e;
+          supportsAll = false; // old script: fall back to one day at a time
+        }
+      }
+      const date = current.date || startDate();
+      const d = await call({ action: 'day', date });
+      const days = Object.assign({}, data ? data.days : {});
+      days[date] = d;
+      setData({ fetchedAt: Date.now(), person: data ? data.person : '', days });
+    } catch (e) {
+      refreshError = e.message;
+      throw e;
+    } finally {
+      refreshing = null;
+    }
+  })();
+  refreshing.then(() => { if (current.screen === 'day') renderDayBody(); updateSync(); },
+                  (e) => {
+                    if (/PIN/.test(e.message)) return showSetup(e.message);
+                    if (current.screen === 'day') renderDayBody(); updateSync();
+                  });
+  return refreshing;
+}
+
+function needsRefresh(dateStr) {
+  if (!data) return true;
+  if (!supportsAll && !data.days[dateStr]) return true;
+  return Date.now() - data.fetchedAt > STALE_MS;
+}
+
+function updateSync() {
+  const el = document.getElementById('sync');
+  if (!el) return;
+  if (refreshing) el.textContent = 'Updating…';
+  else if (refreshError && data) el.textContent = 'Could not update (' + friendly(refreshError) + ') · showing copy from ' + clock(data.fetchedAt);
+  else if (data) el.textContent = 'Updated ' + clock(data.fetchedAt);
+  else el.textContent = '';
+}
+
+/* ---------- Backlog 1: last time's weight ---------- */
+function buildLastIndex() {
+  lastIndex = {};
+  if (!data) return;
+  Object.keys(data.days).sort().reverse().forEach(date => {
+    data.days[date].sessions.forEach(s => s.exercises.forEach(x => {
+      if (x.info || !x.logged || !(filled(x.logged.weight) || filled(x.logged.reps))) return;
+      (lastIndex[x.exercise] = lastIndex[x.exercise] || []).push({ date, weight: x.logged.weight, reps: x.logged.reps });
+    }));
+  });
+}
+function lastFor(exercise, beforeDate) {
+  return (lastIndex[exercise] || []).find(e => e.date < beforeDate) || null;
+}
+function lastText(e) {
+  const parts = [];
+  if (filled(e.weight)) parts.push(esc(e.weight) + ' kg');
+  if (filled(e.reps)) parts.push((parts.length ? '× ' : '') + esc(e.reps));
+  return 'Last: ' + parts.join(' ') + ' · ' + esc(short(e.date));
+}
+
+/* ---------- Backlog 2: streak + attendance ---------- */
+// Counts sessions up to and including today. Missed breaks the streak.
+// Sessions not logged yet (still Pending) don't break it, but are counted so you can catch up.
+function computeStats() {
+  const t = today();
+  const list = [];
+  Object.keys(data.days).sort().forEach(date => {
+    if (date > t) return;
+    data.days[date].sessions.forEach(s => list.push({ date, status: s.status }));
+  });
+  let attended = 0, missed = 0, unlogged = 0, streak = 0, streakOpen = true;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const { date, status } = list[i];
+    if (status === 'Attended') { attended++; if (streakOpen) streak++; }
+    else if (status === 'Missed') { missed++; streakOpen = false; }
+    else if (status === 'Pending' && date < t) unlogged++;
+  }
+  return { attended, logged: attended + missed, unlogged, streak };
+}
+function statsHtml() {
+  if (!data || !supportsAll) return '';
+  const st = computeStats();
+  if (!st.logged && !st.unlogged) return '';
+  const main = st.logged
+    ? `<strong>${st.streak ? '🔥 ' : ''}${st.streak}-session streak</strong><span>${st.attended}/${st.logged} attended</span>`
+    : `<strong>No sessions logged yet</strong><span></span>`;
+  return `<div class="card"><div class="stats">${main}</div>
+    ${st.unlogged ? `<div class="muted">${st.unlogged} earlier session${st.unlogged > 1 ? 's' : ''} not logged yet</div>` : ''}</div>`;
 }
 
 /* ---------- Setup ---------- */
 function showSetup(error, typedUrl, typedPin) {
+  current.screen = 'setup';
   const u = typedUrl != null ? typedUrl : store.url, pn = typedPin != null ? typedPin : store.pin;
   app.innerHTML = `
     <h1>Set up</h1>
@@ -101,78 +231,103 @@ function showSetup(error, typedUrl, typedPin) {
       <label for="pin">PIN</label>
       <input id="pin" type="password" inputmode="numeric" autocomplete="off" value="${esc(pn)}">
       <p><button id="connect">Connect</button></p>
-    </div>`;
+    </div>
+    ${store.url && store.pin ? '<p><button class="ghost" id="cancel">‹ Back</button></p>' : ''}`;
+  const cancel = document.getElementById('cancel');
+  if (cancel) cancel.onclick = () => showDay(current.date || startDate());
   document.getElementById('connect').onclick = async (ev) => {
     const url = document.getElementById('url').value.trim();
     const pin = document.getElementById('pin').value.trim();
     if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(url)) return showSetup('The link should start with https://script.google.com/ and end in /exec', url, pin);
     ev.target.disabled = true; ev.target.textContent = 'Checking…';
     try {
-      const r = await call({ action: 'ping' }, url, pin);
+      await call({ action: 'ping' }, url, pin);
       store.save(url, pin);
-      current.person = r.person;
+      data = cache.get(); buildLastIndex(); supportsAll = true;
       showDay(startDate());
     } catch (e) { showSetup(e.message === 'Failed to fetch' ? 'Could not reach the sheet. Check the link.' : e.message, url, pin); }
   };
 }
 
 /* ---------- Day ---------- */
-async function showDay(dateStr) {
+function showDay(dateStr, flash) {
+  current.screen = 'day';
   current.date = dateStr;
-  const isToday = dateStr === iso(new Date());
+  const isToday = dateStr === today();
   app.innerHTML = `
     <div class="nav">
       <button class="ghost" id="prev" ${dateStr <= FIRST_DAY ? 'disabled' : ''}>‹ Prev</button>
-      <span class="muted">${isToday ? 'Today' : ''}</span>
+      <button class="ghost" id="today" ${isToday ? 'disabled' : ''}>${isToday ? 'Today' : 'Go to today'}</button>
       <button class="ghost" id="next" ${dateStr >= LAST_DAY ? 'disabled' : ''}>Next ›</button>
     </div>
     <h1>${esc(pretty(dateStr))}</h1>
-    <div id="body"><p class="muted">Loading…</p></div>
-    <p><button class="ghost" id="settings">Settings</button></p>`;
+    ${flash ? `<div class="msg good" id="flash">${esc(flash)}</div>` : ''}
+    <div id="body"></div>
+    <div class="sync" id="sync"></div>
+    <p class="row"><button class="ghost" id="refresh">Refresh</button><button class="ghost" id="settings">Settings</button></p>`;
   document.getElementById('prev').onclick = () => showDay(addDays(dateStr, -1));
   document.getElementById('next').onclick = () => showDay(addDays(dateStr, 1));
+  document.getElementById('today').onclick = () => showDay(startDate());
   document.getElementById('settings').onclick = () => showSetup();
+  document.getElementById('refresh').onclick = () => refresh().catch(() => {});
+  if (flash) setTimeout(() => { const f = document.getElementById('flash'); if (f) f.remove(); }, 2500);
+  renderDayBody();
+  updateSync();
+  if (needsRefresh(dateStr)) refresh().catch(() => {});
+}
+
+function renderDayBody() {
   const body = document.getElementById('body');
-  try {
-    const d = await call({ action: 'day', date: dateStr });
-    if (current.date !== dateStr) return; // user moved on
-    current.data = d;
-    if (!d.sessions.length) { body.innerHTML = `<p class="muted">Week ${esc(d.week)}</p><div class="card"><h2>Rest day</h2></div>`; return; }
-    body.innerHTML = `<p class="muted">Week ${esc(d.week)}</p>` + d.sessions.map((s, i) => `
-      <div class="card session" data-i="${i}">
-        <div><div class="muted">${esc(s.slot === 'Main' ? 'Session' : s.slot)}</div><h2>${esc(s.session)}</h2></div>
-        <span class="badge ${esc(s.status)}">${esc(s.status)}</span>
-      </div>`).join('');
-    body.querySelectorAll('.session').forEach(el => el.onclick = () => showSession(Number(el.dataset.i)));
-  } catch (e) {
-    if (/PIN/.test(e.message)) return showSetup(e.message);
-    body.innerHTML = `<div class="msg err">${esc(e.message === 'Failed to fetch' ? 'No connection to the sheet. Try again.' : e.message)}</div>`;
+  if (!body) return;
+  const dateStr = current.date;
+  const d = data && data.days[dateStr];
+  if (!d) {
+    body.innerHTML = refreshing || !refreshError
+      ? '<p class="muted">Loading…</p>'
+      : `<div class="msg err">${esc(friendly(refreshError))} Try again.</div>`;
+    return;
   }
+  const head = statsHtml() + `<p class="muted">Week ${esc(d.week)}</p>`;
+  if (!d.sessions.length) { body.innerHTML = head + '<div class="card"><h2>Rest day</h2></div>'; return; }
+  body.innerHTML = head + d.sessions.map((s, i) => `
+    <div class="card session" data-i="${i}">
+      <div><div class="muted">${esc(s.slot === 'Main' ? 'Session' : s.slot)}</div><h2>${esc(s.session)}</h2></div>
+      <span class="badge ${esc(s.status)}">${esc(s.status)}</span>
+    </div>`).join('');
+  body.querySelectorAll('.session').forEach(el => el.onclick = () => showSession(Number(el.dataset.i)));
 }
 
 /* ---------- Session ---------- */
 function showSession(i) {
-  const s = current.data.sessions[i];
-  const exHtml = s.exercises.map((x, j) => x.info ? `
+  current.screen = 'session';
+  const date = current.date;
+  const s = data.days[date].sessions[i];
+  const slot = s.slot;
+  const exHtml = s.exercises.map((x, j) => {
+    if (x.info) return `
       <div class="card info">
         <div class="muted">Flow format</div><h3>${esc(x.setsReps)}</h3>
         ${x.notes ? `<div class="muted">${esc(x.notes)}</div>` : ''}
-      </div>` : `
+      </div>`;
+    const last = lastFor(x.exercise, date);
+    return `
       <div class="card ex">
         <h3>${esc(x.exercise)}</h3>
         <div class="muted">${esc(x.setsReps)}${x.rest ? ' · rest ' + esc(x.rest) : ''}</div>
         ${x.notes ? `<div class="muted">${esc(x.notes)}</div>` : ''}
+        ${last ? `<div class="last">${lastText(last)}</div>` : ''}
         <div class="inputs">
           <div><label for="w${j}">Weight (kg)</label>
             <input id="w${j}" inputmode="decimal" value="${esc(x.logged ? x.logged.weight : '')}"></div>
           <div><label for="r${j}">Reps done</label>
             <input id="r${j}" inputmode="text" placeholder="e.g. 8,8,7" value="${esc(x.logged ? x.logged.reps : '')}"></div>
         </div>
-      </div>`).join('');
+      </div>`;
+  }).join('');
   app.innerHTML = `
-    <div class="nav"><button class="ghost" id="back">‹ ${esc(pretty(current.date))}</button><span></span></div>
+    <div class="nav"><button class="ghost" id="back">‹ ${esc(pretty(date))}</button><span></span></div>
     <h1>${esc(s.session)}</h1>
-    <p class="muted">${esc(s.slot === 'Main' ? '' : s.slot + ' · ')}Status: <span class="badge ${esc(s.status)}">${esc(s.status)}</span></p>
+    <p class="muted">${esc(slot === 'Main' ? '' : slot + ' · ')}Status: <span class="badge ${esc(s.status)}">${esc(s.status)}</span></p>
     ${exHtml}
     <label for="notes">Notes (how it felt)</label>
     <textarea id="notes">${esc(s.notes)}</textarea>
@@ -181,26 +336,37 @@ function showSession(i) {
       <button class="bad" id="missed">Missed</button>
       <button class="ok" id="attended">Attended – save</button>
     </div>`;
-  document.getElementById('back').onclick = () => showDay(current.date);
+  document.getElementById('back').onclick = () => showDay(date);
 
   const save = async (status, btn) => {
     const weights = s.exercises.map((x, j) => x.info ? null : {
       exercise: x.exercise,
-      weight: document.getElementById('w' + j).value,
-      reps: document.getElementById('r' + j).value
+      weight: document.getElementById('w' + j).value.trim(),
+      reps: document.getElementById('r' + j).value.trim()
     }).filter(Boolean);
+    const notes = document.getElementById('notes').value;
     const buttons = app.querySelectorAll('.actions button');
     buttons.forEach(b => b.disabled = true);
     const label = btn.textContent; btn.textContent = 'Saving…';
     const msg = document.getElementById('msg');
     try {
-      await call({ action: 'save', date: current.date, slot: s.slot, status,
-                   notes: document.getElementById('notes').value,
+      await call({ action: 'save', date, slot, status, notes,
                    weights: status === 'Attended' ? weights : undefined });
-      msg.innerHTML = `<div class="msg good">Saved as ${esc(status)}.</div>`;
-      setTimeout(() => showDay(current.date), 800);
+      // Update the copy on the phone straight away (no need to reload from the sheet)
+      const sess = data.days[date] && data.days[date].sessions.find(x => x.slot === slot);
+      if (sess) {
+        sess.status = status;
+        sess.notes = notes.replace(/\s*\n\s*/g, ' ').trim();
+        if (status === 'Attended') sess.exercises.forEach(x => {
+          if (x.info) return;
+          const w = weights.find(v => v.exercise === x.exercise);
+          x.logged = w && (w.weight || w.reps) ? { weight: w.weight, reps: w.reps, notes: '' } : null;
+        });
+        setData(data);
+      }
+      showDay(date, 'Saved as ' + status + '.');
     } catch (e) {
-      msg.innerHTML = `<div class="msg err">Not saved: ${esc(e.message === 'Failed to fetch' ? 'no connection. Try again.' : e.message)}</div>`;
+      msg.innerHTML = `<div class="msg err">Not saved: ${esc(friendly(e.message))} Try again.</div>`;
       buttons.forEach(b => b.disabled = false); btn.textContent = label;
     }
   };
@@ -209,7 +375,11 @@ function showSession(i) {
 }
 
 /* ---------- Start ---------- */
-if (store.url && store.pin) showDay(startDate()); else showSetup();
+// Coming back to the app after a while: refresh quietly
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && current.screen === 'day' && needsRefresh(current.date)) refresh().catch(() => {});
+});
+if (store.url && store.pin) { data = cache.get(); buildLastIndex(); showDay(startDate()); } else showSetup();
 </script>
 </body>
 </html>
