@@ -43,6 +43,11 @@
   .info { background:#eef3f1; } .info h3 { margin:2px 0; font-size:16px; }
   .stats { display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .stats strong { font-size:17px; }
+  .bar { height:8px; background:#eee; border-radius:8px; margin:8px 0 4px; overflow:hidden; }
+  .bar > div { height:100%; background:var(--ok); border-radius:8px; }
+  .right { display:flex; align-items:center; gap:8px; }
+  .tick { width:40px; height:40px; padding:0; border-radius:50%; background:#fff; color:var(--ok);
+          border:2px solid var(--ok); font-size:20px; line-height:1; }
   .sync { font-size:12px; color:var(--muted); text-align:center; min-height:16px; }
   .actions { display:flex; gap:8px; margin:16px 0 32px; }
   .actions button { flex:1; padding:14px; }
@@ -166,19 +171,25 @@ function updateSync() {
   else el.textContent = '';
 }
 
-/* ---------- Backlog 1: last time's weight ---------- */
+/* ---------- Sessions with no weights (run, Muay Thai, steps): just tick them off ---------- */
+const SIMPLE_RE = /\b(run|muay thai|5k|steps|walk)\b/i;
+function isSimple(s) { return SIMPLE_RE.test(s.session); }
+
+/* ---------- Last time's weight ---------- */
+// Matched on session + exercise, so the kettlebell "Bent-over row" never picks up the Upper A barbell row.
 function buildLastIndex() {
   lastIndex = {};
   if (!data) return;
   Object.keys(data.days).sort().reverse().forEach(date => {
     data.days[date].sessions.forEach(s => s.exercises.forEach(x => {
       if (x.info || !x.logged || !(filled(x.logged.weight) || filled(x.logged.reps))) return;
-      (lastIndex[x.exercise] = lastIndex[x.exercise] || []).push({ date, weight: x.logged.weight, reps: x.logged.reps });
+      const key = s.session + '|' + x.exercise;
+      (lastIndex[key] = lastIndex[key] || []).push({ date, weight: x.logged.weight, reps: x.logged.reps });
     }));
   });
 }
-function lastFor(exercise, beforeDate) {
-  return (lastIndex[exercise] || []).find(e => e.date < beforeDate) || null;
+function lastFor(session, exercise, beforeDate) {
+  return (lastIndex[session + '|' + exercise] || []).find(e => e.date < beforeDate) || null;
 }
 function lastText(e) {
   const parts = [];
@@ -187,34 +198,54 @@ function lastText(e) {
   return 'Last: ' + parts.join(' ') + ' · ' + esc(short(e.date));
 }
 
-/* ---------- Backlog 2: streak + attendance ---------- */
-// Counts sessions up to and including today. Missed breaks the streak.
-// Sessions not logged yet (still Pending) don't break it, but are counted so you can catch up.
-function computeStats() {
+/* ---------- Week progress: sessions done this week ---------- */
+// For the week of the day on screen. Total = all planned sessions that week (optional ones left out).
+// Optional sessions (e.g. Shoulders) show as a bonus when attended.
+function isOptional(s) { return /optional/i.test(s.session) || s.status === 'Optional'; }
+function weekStats(week) {
   const t = today();
-  const list = [];
-  Object.keys(data.days).sort().forEach(date => {
-    if (date > t) return;
-    data.days[date].sessions.forEach(s => list.push({ date, status: s.status }));
+  let total = 0, done = 0, missed = 0, unlogged = 0, extra = 0;
+  Object.keys(data.days).forEach(date => {
+    const d = data.days[date];
+    if (String(d.week) !== String(week)) return;
+    d.sessions.forEach(s => {
+      if (isOptional(s)) { if (s.status === 'Attended') extra++; return; }
+      total++;
+      if (s.status === 'Attended') done++;
+      else if (s.status === 'Missed') missed++;
+      else if (date < t) unlogged++;
+    });
   });
-  let attended = 0, missed = 0, unlogged = 0, streak = 0, streakOpen = true;
-  for (let i = list.length - 1; i >= 0; i--) {
-    const { date, status } = list[i];
-    if (status === 'Attended') { attended++; if (streakOpen) streak++; }
-    else if (status === 'Missed') { missed++; streakOpen = false; }
-    else if (status === 'Pending' && date < t) unlogged++;
-  }
-  return { attended, logged: attended + missed, unlogged, streak };
+  return { total, done, missed, unlogged, extra };
 }
-function statsHtml() {
+function statsHtml(week) {
   if (!data || !supportsAll) return '';
-  const st = computeStats();
-  if (!st.logged && !st.unlogged) return '';
-  const main = st.logged
-    ? `<strong>${st.streak ? '🔥 ' : ''}${st.streak}-session streak</strong><span>${st.attended}/${st.logged} attended</span>`
-    : `<strong>No sessions logged yet</strong><span></span>`;
-  return `<div class="card"><div class="stats">${main}</div>
-    ${st.unlogged ? `<div class="muted">${st.unlogged} earlier session${st.unlogged > 1 ? 's' : ''} not logged yet</div>` : ''}</div>`;
+  const st = weekStats(week);
+  if (!st.total) return '';
+  const pct = Math.round(100 * st.done / st.total);
+  const bits = [];
+  if (st.missed) bits.push(st.missed + ' missed');
+  if (st.unlogged) bits.push(st.unlogged + ' not logged yet');
+  if (st.extra) bits.push('+' + st.extra + ' optional');
+  return `<div class="card">
+    <div class="stats"><strong>${st.done === st.total ? '🔥 ' : ''}Week ${esc(week)}</strong><span><strong>${st.done}/${st.total}</strong> done</span></div>
+    <div class="bar"><div style="width:${pct}%"></div></div>
+    ${bits.length ? `<div class="muted">${bits.join(' · ')}</div>` : ''}</div>`;
+}
+
+/* ---------- Save a status (used by the session screen and the ✓ button) ---------- */
+async function saveStatus(date, slot, status, notes, weights) {
+  await call({ action: 'save', date, slot, status, notes, weights });
+  const sess = data.days[date] && data.days[date].sessions.find(x => x.slot === slot);
+  if (!sess) return;
+  sess.status = status;
+  if (typeof notes === 'string') sess.notes = notes.replace(/\s*\n\s*/g, ' ').trim();
+  if (weights) sess.exercises.forEach(x => {
+    if (x.info) return;
+    const w = weights.find(v => v.exercise === x.exercise);
+    x.logged = w && (w.weight || w.reps) ? { weight: w.weight, reps: w.reps, notes: '' } : null;
+  });
+  setData(data);
 }
 
 /* ---------- Setup ---------- */
@@ -287,14 +318,30 @@ function renderDayBody() {
       : `<div class="msg err">${esc(friendly(refreshError))} Try again.</div>`;
     return;
   }
-  const head = statsHtml() + `<p class="muted">Week ${esc(d.week)}</p>`;
+  const head = statsHtml(d.week) || `<p class="muted">Week ${esc(d.week)}</p>`;
   if (!d.sessions.length) { body.innerHTML = head + '<div class="card"><h2>Rest day</h2></div>'; return; }
-  body.innerHTML = head + d.sessions.map((s, i) => `
+  body.innerHTML = head + '<div id="daymsg"></div>' + d.sessions.map((s, i) => `
     <div class="card session" data-i="${i}">
       <div><div class="muted">${esc(s.slot === 'Main' ? 'Session' : s.slot)}</div><h2>${esc(s.session)}</h2></div>
-      <span class="badge ${esc(s.status)}">${esc(s.status)}</span>
+      <div class="right">
+        <span class="badge ${esc(s.status)}">${esc(s.status)}</span>
+        ${isSimple(s) && s.status !== 'Attended' ? `<button class="tick" data-tick="${i}" aria-label="Mark attended">✓</button>` : ''}
+      </div>
     </div>`).join('');
   body.querySelectorAll('.session').forEach(el => el.onclick = () => showSession(Number(el.dataset.i)));
+  body.querySelectorAll('.tick').forEach(btn => btn.onclick = async (ev) => {
+    ev.stopPropagation();
+    const s = d.sessions[Number(btn.dataset.tick)];
+    btn.disabled = true; btn.textContent = '…';
+    try {
+      await saveStatus(dateStr, s.slot, 'Attended'); // notes and weights left as they are
+      if (current.screen === 'day' && current.date === dateStr) renderDayBody();
+    } catch (e) {
+      btn.disabled = false; btn.textContent = '✓';
+      const m = document.getElementById('daymsg');
+      if (m) m.innerHTML = `<div class="msg err">Not saved: ${esc(friendly(e.message))} Try again.</div>`;
+    }
+  });
 }
 
 /* ---------- Session ---------- */
@@ -303,13 +350,17 @@ function showSession(i) {
   const date = current.date;
   const s = data.days[date].sessions[i];
   const slot = s.slot;
-  const exHtml = s.exercises.map((x, j) => {
+  const simple = isSimple(s);
+  const exHtml = simple ? `
+      <div class="card">${s.exercises.filter(x => !x.info).map(x =>
+        `<h3 style="margin:0">${esc(x.exercise)}</h3><div class="muted">${esc(x.setsReps)}${x.notes ? ' · ' + esc(x.notes) : ''}</div>`).join('')}
+      </div>` : s.exercises.map((x, j) => {
     if (x.info) return `
       <div class="card info">
         <div class="muted">Flow format</div><h3>${esc(x.setsReps)}</h3>
         ${x.notes ? `<div class="muted">${esc(x.notes)}</div>` : ''}
       </div>`;
-    const last = lastFor(x.exercise, date);
+    const last = lastFor(s.session, x.exercise, date);
     return `
       <div class="card ex">
         <h3>${esc(x.exercise)}</h3>
@@ -334,12 +385,12 @@ function showSession(i) {
     <div id="msg"></div>
     <div class="actions">
       <button class="bad" id="missed">Missed</button>
-      <button class="ok" id="attended">Attended – save</button>
+      <button class="ok" id="attended">${simple ? '✓ Attended' : 'Attended – save'}</button>
     </div>`;
   document.getElementById('back').onclick = () => showDay(date);
 
   const save = async (status, btn) => {
-    const weights = s.exercises.map((x, j) => x.info ? null : {
+    const weights = simple ? [] : s.exercises.map((x, j) => x.info ? null : {
       exercise: x.exercise,
       weight: document.getElementById('w' + j).value.trim(),
       reps: document.getElementById('r' + j).value.trim()
@@ -350,20 +401,8 @@ function showSession(i) {
     const label = btn.textContent; btn.textContent = 'Saving…';
     const msg = document.getElementById('msg');
     try {
-      await call({ action: 'save', date, slot, status, notes,
-                   weights: status === 'Attended' ? weights : undefined });
-      // Update the copy on the phone straight away (no need to reload from the sheet)
-      const sess = data.days[date] && data.days[date].sessions.find(x => x.slot === slot);
-      if (sess) {
-        sess.status = status;
-        sess.notes = notes.replace(/\s*\n\s*/g, ' ').trim();
-        if (status === 'Attended') sess.exercises.forEach(x => {
-          if (x.info) return;
-          const w = weights.find(v => v.exercise === x.exercise);
-          x.logged = w && (w.weight || w.reps) ? { weight: w.weight, reps: w.reps, notes: '' } : null;
-        });
-        setData(data);
-      }
+      // Weights only for weight sessions marked Attended; the phone copy is updated straight away
+      await saveStatus(date, slot, status, notes, status === 'Attended' && !simple ? weights : undefined);
       showDay(date, 'Saved as ' + status + '.');
     } catch (e) {
       msg.innerHTML = `<div class="msg err">Not saved: ${esc(friendly(e.message))} Try again.</div>`;
