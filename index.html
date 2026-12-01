@@ -65,16 +65,26 @@
   .msg { padding:10px 12px; border-radius:10px; margin:12px 0; }
   .msg.err { background:#fbe4e4; color:var(--bad); } .msg.good { background:#e3f1e4; color:var(--ok); }
   .hidden { display:none; }
+  /* Progress page */
+  h3.sec { font-size:15px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:22px 0 4px; }
+  .wk { padding:10px 0; border-top:1px solid var(--line); }
+  .wk:first-child { border-top:0; padding-top:0; }
+  .pex { padding:10px 0; border-top:1px solid var(--line); }
+  .pex:first-of-type { border-top:0; }
+  .pex .name { font-weight:600; }
+  .pex .line { font-size:14px; }
+  .up { color:var(--ok); } .down { color:var(--bad); }
 </style>
 </head>
 <body>
 <main id="app"><p class="muted">Loading…</p></main>
 
 <script>
-/* Training app v2 (1 Dec 2026) – reads/writes your sheet through its Apps Script link.
+/* Training app v2.3 (1 Dec 2026) – reads/writes your sheet through its Apps Script link.
    The link and PIN are stored only on this phone (never in this code).
    Speed: the whole 8 weeks are loaded in one call and kept on the phone,
-   so screens open instantly and refresh quietly in the background. */
+   so screens open instantly and refresh quietly in the background.
+   v2.3: Progress page (attendance per week + latest/best per exercise). */
 const store = {
   get url() { try { return localStorage.getItem('scriptUrl') || ''; } catch (e) { return ''; } },
   get pin() { try { return localStorage.getItem('pin') || ''; } catch (e) { return ''; } },
@@ -105,6 +115,7 @@ function addDays(dateStr, n) { const [y, m, d] = dateStr.split('-').map(Number);
 function toDate(dateStr) { const [y, m, d] = dateStr.split('-').map(Number); return new Date(y, m - 1, d); }
 function pretty(dateStr) { return toDate(dateStr).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }); }
 function short(dateStr) { return toDate(dateStr).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }); }
+function dayMonth(dateStr) { return toDate(dateStr).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }); }
 function clock(ms) { return new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }); }
 function today() { return iso(new Date()); }
 function startDate() { const t = today(); return t < FIRST_DAY ? FIRST_DAY : t > LAST_DAY ? LAST_DAY : t; }
@@ -127,6 +138,12 @@ function setData(d) {
   data = d;
   cache.set(d);
   buildLastIndex();
+}
+
+function rerender() {
+  if (current.screen === 'day') renderDayBody();
+  else if (current.screen === 'progress') renderProgressBody();
+  updateSync();
 }
 
 function refresh() {
@@ -159,17 +176,16 @@ function refresh() {
       refreshing = null;
     }
   })();
-  refreshing.then(() => { if (current.screen === 'day') renderDayBody(); updateSync(); },
-                  (e) => {
-                    if (/PIN/.test(e.message)) return showSetup(e.message);
-                    if (current.screen === 'day') renderDayBody(); updateSync();
-                  });
+  refreshing.then(rerender, (e) => {
+    if (/PIN/.test(e.message)) return showSetup(e.message);
+    rerender();
+  });
   return refreshing;
 }
 
 function needsRefresh(dateStr) {
   if (!data) return true;
-  if (!supportsAll && !data.days[dateStr]) return true;
+  if (dateStr && !supportsAll && !data.days[dateStr]) return true;
   return Date.now() - data.fetchedAt > STALE_MS;
 }
 
@@ -226,19 +242,146 @@ function weekStats(week) {
   });
   return { total, done, missed, unlogged, extra };
 }
+function weekBits(st) {
+  const bits = [];
+  if (st.missed) bits.push(st.missed + ' missed');
+  if (st.unlogged) bits.push(st.unlogged + ' not logged yet');
+  if (st.extra) bits.push('+' + st.extra + ' optional');
+  return bits;
+}
 function statsHtml(week) {
   if (!data || !supportsAll) return '';
   const st = weekStats(week);
   if (!st.total) return '';
   const pct = Math.round(100 * st.done / st.total);
-  const bits = [];
-  if (st.missed) bits.push(st.missed + ' missed');
-  if (st.unlogged) bits.push(st.unlogged + ' not logged yet');
-  if (st.extra) bits.push('+' + st.extra + ' optional');
+  const bits = weekBits(st);
   return `<div class="card">
     <div class="stats"><strong>${st.done === st.total ? '🔥 ' : ''}Week ${esc(week)}</strong><span><strong>${st.done}/${st.total}</strong> done</span></div>
     <div class="bar"><div style="width:${pct}%"></div></div>
     ${bits.length ? `<div class="muted">${bits.join(' · ')}</div>` : ''}</div>`;
+}
+
+/* ---------- Progress page (backlog 3) ----------
+   Uses only the copy already on the phone: no script change.
+   1) Attendance per week (weeks that have started).
+   2) Per exercise (session + exercise, same matching as "Last"): latest, best, times logged. */
+function nums(v) {
+  return splitVals(v, 0).map(t => Number(String(t).replace(',', '.'))).filter(n => !isNaN(n) && n > 0);
+}
+function maxOf(v) { const n = nums(v); return n.length ? Math.max(...n) : 0; }
+function fmtKg(n) { return (Math.round(n * 100) / 100) + ' kg'; }
+
+function progressData() {
+  const t = today();
+  // Weeks: first and last date of each, from the plan itself
+  const wk = {};
+  Object.keys(data.days).sort().forEach(date => {
+    const w = String(data.days[date].week);
+    (wk[w] = wk[w] || { first: date, last: date }).last = date;
+  });
+  const weeks = Object.keys(wk)
+    .filter(w => wk[w].first <= t)
+    .sort((a, b) => Number(a) - Number(b))
+    .map(w => Object.assign({ week: w, current: wk[w].first <= t && t <= wk[w].last }, wk[w], weekStats(w)));
+  const overall = weeks.reduce((o, w) => ({ done: o.done + w.done, missed: o.missed + w.missed, unlogged: o.unlogged + w.unlogged, extra: o.extra + w.extra }),
+                               { done: 0, missed: 0, unlogged: 0, extra: 0 });
+
+  // Exercises, grouped by session, in plan order
+  const groups = [], seen = {};
+  Object.keys(data.days).sort().forEach(date => data.days[date].sessions.forEach(s => s.exercises.forEach(x => {
+    const key = s.session + '|' + x.exercise;
+    if (x.info || seen[key] || !lastIndex[key]) return;
+    seen[key] = true;
+    let g = groups.find(g => g.session === s.session);
+    if (!g) groups.push(g = { session: s.session, items: [] });
+    const entries = lastIndex[key];            // newest first
+    const latest = entries[0], prev = entries[1] || null;
+    let best = null;                           // heaviest single set; first time it was reached
+    entries.slice().reverse().forEach(e => { const m = maxOf(e.weight); if (m && (!best || m > best.kg)) best = { kg: m, date: e.date }; });
+    let bestReps = null;                       // for exercises logged with reps only (no weight)
+    if (!best) entries.slice().reverse().forEach(e => { const m = maxOf(e.reps); if (m && (!bestReps || m > bestReps.reps)) bestReps = { reps: m, date: e.date }; });
+    let trend = '';
+    if (prev) {
+      const a = maxOf(latest.weight), b = maxOf(prev.weight);
+      if (a && b) trend = a > b ? 'up' : a < b ? 'down' : 'same';
+    }
+    g.items.push({ exercise: x.exercise, latest, best, bestReps, trend, count: entries.length });
+  })));
+  return { weeks, overall, groups };
+}
+
+function showProgress() {
+  current.screen = 'progress';
+  app.innerHTML = `
+    <div class="nav"><button class="ghost" id="back">‹ ${esc(pretty(current.date || startDate()))}</button><span></span></div>
+    <h1>Progress${data && data.person ? ' · ' + esc(data.person) : ''}</h1>
+    <div id="body"></div>
+    <div class="sync" id="sync"></div>
+    <p class="row"><button class="ghost" id="refresh">Refresh</button></p>`;
+  document.getElementById('back').onclick = () => showDay(current.date || startDate());
+  document.getElementById('refresh').onclick = () => refresh().catch(() => {});
+  renderProgressBody();
+  updateSync();
+  if (needsRefresh()) refresh().catch(() => {});
+}
+
+function renderProgressBody() {
+  const body = document.getElementById('body');
+  if (!body) return;
+  if (!data || !Object.keys(data.days).length) {
+    body.innerHTML = refreshing || !refreshError ? '<p class="muted">Loading…</p>'
+      : `<div class="msg err">${esc(friendly(refreshError))} Try again.</div>`;
+    return;
+  }
+  if (!supportsAll) {
+    body.innerHTML = '<div class="msg err">Progress needs the newer sheet script (v2). Ask Noam to update the script for this sheet.</div>';
+    return;
+  }
+  const p = progressData();
+  const o = p.overall, logged = o.done + o.missed;
+  const oBits = [];
+  if (o.missed) oBits.push(o.missed + ' missed');
+  if (o.unlogged) oBits.push(o.unlogged + ' not logged yet');
+  if (o.extra) oBits.push('+' + o.extra + ' optional');
+
+  const weeksHtml = p.weeks.length ? p.weeks.map(w => {
+    const pct = w.total ? Math.round(100 * w.done / w.total) : 0;
+    const bits = weekBits(w);
+    return `<div class="wk">
+      <div class="stats"><span><strong>${w.done === w.total && w.total ? '🔥 ' : ''}Week ${esc(w.week)}</strong>
+        <span class="muted"> · ${esc(dayMonth(w.first))}–${esc(dayMonth(w.last))}${w.current ? ' · this week' : ''}</span></span>
+        <span><strong>${w.done}/${w.total}</strong></span></div>
+      <div class="bar"><div style="width:${pct}%"></div></div>
+      ${bits.length ? `<div class="muted">${bits.join(' · ')}</div>` : ''}
+    </div>`;
+  }).join('') : '<p class="muted">The plan hasn\'t started yet.</p>';
+
+  const exHtml = p.groups.length ? p.groups.map(g => `
+    <div class="card"><h2>${esc(g.session)}</h2>
+      ${g.items.map(it => {
+        const arrow = it.trend === 'up' ? ' <span class="up">▲</span>' : it.trend === 'down' ? ' <span class="down">▼</span>' : '';
+        const bestLine = it.best ? `Best: ${esc(fmtKg(it.best.kg))} · ${esc(short(it.best.date))}`
+          : it.bestReps ? `Best: ${esc(it.bestReps.reps)} reps · ${esc(short(it.bestReps.date))}` : '';
+        return `<div class="pex">
+          <div class="name">${esc(it.exercise)}</div>
+          <div class="line">Latest: ${esc(setsSummary(setsFrom(it.latest, 1)))} · ${esc(short(it.latest.date))}${arrow}</div>
+          ${bestLine ? `<div class="line">${bestLine}</div>` : ''}
+          <div class="muted">Logged ${it.count} time${it.count === 1 ? '' : 's'}</div>
+        </div>`;
+      }).join('')}
+    </div>`).join('') : '<div class="card"><p class="muted" style="margin:0">No weights logged yet. They show here after you save a session as Attended.</p></div>';
+
+  body.innerHTML = `
+    <h3 class="sec">Attendance</h3>
+    <div class="card">
+      <div class="stats"><strong>${logged ? Math.round(100 * o.done / logged) + '% attended' : 'Nothing logged yet'}</strong><span><strong>${o.done}/${logged}</strong></span></div>
+      <div class="muted">Attended out of sessions marked Attended or Missed, so far.</div>
+      ${oBits.length ? `<div class="muted">${oBits.join(' · ')}</div>` : ''}
+    </div>
+    <div class="card">${weeksHtml}</div>
+    <h3 class="sec">Weights</h3>
+    <p class="muted" style="margin:0">▲ ▼ = heaviest set compared with the time before.</p>
+    ${exHtml}`;
 }
 
 /* ---------- Save a status (used by the session screen and the ✓ button) ---------- */
@@ -303,11 +446,12 @@ function showDay(dateStr, flash) {
     ${flash ? `<div class="msg good" id="flash">${esc(flash)}</div>` : ''}
     <div id="body"></div>
     <div class="sync" id="sync"></div>
-    <p class="row"><button class="ghost" id="refresh">Refresh</button><button class="ghost" id="settings">Settings</button></p>`;
+    <p class="row"><button class="ghost" id="refresh">Refresh</button><button class="ghost" id="progress">Progress</button><button class="ghost" id="settings">Settings</button></p>`;
   document.getElementById('prev').onclick = () => showDay(addDays(dateStr, -1));
   document.getElementById('next').onclick = () => showDay(addDays(dateStr, 1));
   document.getElementById('today').onclick = () => showDay(startDate());
   document.getElementById('settings').onclick = () => showSetup();
+  document.getElementById('progress').onclick = () => showProgress();
   document.getElementById('refresh').onclick = () => refresh().catch(() => {});
   if (flash) setTimeout(() => { const f = document.getElementById('flash'); if (f) f.remove(); }, 2500);
   renderDayBody();
@@ -512,7 +656,9 @@ function showSession(i) {
 /* ---------- Start ---------- */
 // Coming back to the app after a while: refresh quietly
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && current.screen === 'day' && needsRefresh(current.date)) refresh().catch(() => {});
+  if (document.visibilityState !== 'visible') return;
+  if (current.screen === 'day' && needsRefresh(current.date)) refresh().catch(() => {});
+  else if (current.screen === 'progress' && needsRefresh()) refresh().catch(() => {});
 });
 if (store.url && store.pin) { data = cache.get(); buildLastIndex(); showDay(startDate()); } else showSetup();
 </script>
